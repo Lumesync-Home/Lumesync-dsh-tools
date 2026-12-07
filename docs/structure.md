@@ -20,10 +20,9 @@ package/
 
 ## rainbow（外观）
 
-- 主机侧：注册设置段（`settings.register` / `installSection`），提供 `/api/lume-appearance/config` 读写
+- 主机侧：**只**做配置路由读写（`/api/lume-appearance/config`），配置落在 `$DSH_HOME/plugin-data/lumesync-rainbow/`
 - 浏览器侧：拉配置 → 生成 `<style>` 插到 `<head>` 末尾（最高优先级）→ 渲染设置面板到 `settings.section` slot
-- 配置存插件目录下 `lume-appearance.config.json`（本地，不入库）
-- 依赖 `schemastery` 描述设置 schema
+- 不再依赖 `schemastery`：配置校验由客户端 `normalizeConfig` 单独承担
 
 ## inhand（移动层）
 
@@ -31,12 +30,17 @@ package/
 - 浏览器侧：注入 `@deepseek-ai/dsh-client-ui-layout` 与 `@deepseek-ai/dsh-client-ui-slots`，做抽屉/缩放守卫/viewport/安全区/输入框稳定
 - 仅窄屏生效
 
-## 升级到 DSH 0.2.x 时要注意
+## 0.2.x 迁移结论（已落地，0.2.0 起）
 
-- **settings 服务**改成了「活跃 profile 条目的 Config 字段投影」，旧 `register` / `installSection` 没有等价物 → rainbow 的主机侧要改
-- **preset** 改为插件组合包声明；`persona/toolFilter` 在子代理上被拒
-- **会话格式** v3 → v4（本仓库不涉及会话读写）
-- 具体以官方 `docs/subsystems/settings.md` 与 `docs/upgrade-guide/*` 为准
+在 DSH **0.2.2-rc.5** 上核对运行时契约后的结论：
+
+- **settings 服务**只剩 `configure / describe / update / replace / mutate`，旧 `register` / `installSection` 没有等价物 → rainbow 主机侧已删除这两个分支，不再注册设置段。
+- **客户端 `settingsScope` 服务已不存在**（现存：`layout / locale / sessions / slots / theme / timer / uiWorkspace / workspaces`）。把它留在 `inject` 里会让插件永远 pending 且**不报错**。已改为可选 binder，写盘走私有路由。
+- **`settings.section` slot 仍在**，仍是 list，注册参数 `{ id, order, label }` 未变 → 面板入口不需要改。
+- **`theme.overrideTokens(source, tokens)` 是 0.2.x 新增的官方口子**：一次给 `{ light, dark }` 两套、运行时校验、整层可撤销。当前 rainbow 仍用「注入 `<style>` + `!important`」；后续做调色板功能时建议迁到这个 API。
+- **`__ModuleLoader__.load({ id })` 的 id 必须等于包名**。两个包改名后 client.js 里的 id 还停在旧名（`lumesync-appearance` / `lumesync-mobile`），会导致浏览器侧挂不上、且不报错。**两个都已在 0.5.2 修正**（`lumesync-rainbow` / `lumesync-inhand`）。
+- **配置不要写在包目录**：tgz 安装的包在包管理器 store 里，重装/升级整目录替换，会丢用户配置。已迁到 `$DSH_HOME/plugin-data/<包名>/`。
+
 
 ## 安全
 

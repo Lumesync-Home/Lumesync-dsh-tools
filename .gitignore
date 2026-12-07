@@ -1,3 +1,7 @@
 node_modules/
 *.log
 .DS_Store
+# Local appearance preferences (never committed); written under $DSH_HOME
+# since 0.2.1, still ignored in place for older installs.
+lume-appearance.config.json
+packages/*/lume-appearance.config.json

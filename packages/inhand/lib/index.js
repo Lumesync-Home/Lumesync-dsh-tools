@@ -1,5 +1,5 @@
 /**
- * Host half of lumesync-mobile.
+ * Host half of lumesync-inhand.
  *
  * The whole feature (drawer, zoom guard, viewport meta, safe-area, composer
  * stability) lives in the browser half, which ships via exports["./client"]

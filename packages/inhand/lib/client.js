@@ -1,4 +1,4 @@
-/* lumesync-mobile — client half.
+/* lumesync-inhand — client half.
  *
  * Narrow-screen only (max-width: 1023px, matching the shell's own
  * SIDEBAR_AUTO_COLLAPSE breakpoint). Everything is scoped to
@@ -16,7 +16,7 @@
  *                      browsers do not focus-zoom the page.
  */
 window.__ModuleLoader__.load({
-	id: "lumesync-mobile",
+	id: "lumesync-inhand",
 	factory: (require) => {
 		var module = { exports: {} };
 		var exports = module.exports;
@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
 		// Kept short on purpose: only the mechanisms the four acceptance points
 		// need. Appearances (colours, shadows) lean on the host's own tokens.
 		const CSS = [
-			"/* lumesync-mobile — narrow-screen layout; wide screens never see the marker */",
+			"/* lumesync-inhand — narrow-screen layout; wide screens never see the marker */",
 			"[data-lume-mobile=\"toggle\"],",
 			"[data-lume-mobile=\"fab\"] {",
 			"  display: none;",
@@ -269,7 +269,7 @@ window.__ModuleLoader__.load({
 			if (!el) {
 				el = document.createElement("style");
 				el.id = STYLE_ID;
-				el.setAttribute("data-plugin", "lumesync-mobile");
+				el.setAttribute("data-plugin", "lumesync-inhand");
 			}
 			if (el.textContent !== CSS) el.textContent = CSS;
 			(document.head || document.documentElement).appendChild(el);
@@ -300,7 +300,7 @@ window.__ModuleLoader__.load({
 					document.removeEventListener("gesturestart", onGesture, { passive: false });
 					restore();
 				};
-			}, "lumesync-mobile: viewport + zoom guard");
+			}, "lumesync-inhand: viewport + zoom guard");
 		}
 		//#endregion
 
@@ -455,12 +455,12 @@ window.__ModuleLoader__.load({
 							order: 10
 						}, createToggle(ctx));
 					} catch (e) {
-						console.error("[lumesync-mobile] header toggle register failed", e);
+						console.error("[lumesync-inhand] header toggle register failed", e);
 						return function () {};
 					}
 				});
 			} catch (e) {
-				console.error("[lumesync-mobile] header toggle inject failed", e);
+				console.error("[lumesync-inhand] header toggle inject failed", e);
 			}
 			try {
 				ctx.slots.inject("shell.overlay", function () {
@@ -471,19 +471,19 @@ window.__ModuleLoader__.load({
 							order: 10
 						}, createOverlay(ctx));
 					} catch (e) {
-						console.error("[lumesync-mobile] overlay register failed", e);
+						console.error("[lumesync-inhand] overlay register failed", e);
 						return function () {};
 					}
 				});
 			} catch (e) {
-				console.error("[lumesync-mobile] overlay inject failed", e);
+				console.error("[lumesync-inhand] overlay inject failed", e);
 			}
 			ctx.effect(function () {
 				return function () {
 					var el = document.getElementById(STYLE_ID);
 					if (el && el.parentNode) el.parentNode.removeChild(el);
 				};
-			}, "lumesync-mobile: stylesheet");
+			}, "lumesync-inhand: stylesheet");
 		}
 		//#endregion
 

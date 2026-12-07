@@ -1,17 +1,14 @@
 {
   "name": "lumesync-rainbow",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": false,
-  "description": "Lumesync Rainbow — 外观层：接管配色（4 基色 × 明暗）与字体（中日韩 / 拉丁 / 代码），运行时注入最高优先级 <style>。",
+  "description": "Lumesync Rainbow — 外观层：接管配色（5 色 × 明暗 + 对比度）、配色图提取（同族强调 + 互补气泡）、弥散玻璃 haze、可选的容器级颜色覆盖与字体（中日韩 / 拉丁 / 代码），运行时注入最高优先级 <style>。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./package.json": "./package.json"
-  },
-  "dependencies": {
-    "schemastery": "^3.18.0"
   },
   "dsh": {
     "engines": {

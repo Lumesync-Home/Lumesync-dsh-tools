@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-	id: "lumesync-appearance",
+	id: "lumesync-rainbow",
 	factory: (require) => {
 		var module = { exports: {} };
 		var exports = module.exports;
@@ -75,10 +75,18 @@ window.__ModuleLoader__.load({
 			bgImageLight: "",
 			bgImageDark: "",
 			bgSurfaceAlpha: 78,
-			bgBlur: 0
+			bgBlur: 0,
+			paletteTint: 25,
+			// Opacity of the docked preview panel once it overlays content (narrow).
+			paneAlpha: 88,
+			// Temporary diagnostic: colour-codes the candidate "dock panel" layers so a
+			// report can name the element that actually paints. Never shipped on.
+			debugLayers: false,
+			// Container / secondary colours are always derived since 1.0.0 — no
+			// toggle: a half-themed UI is worse than a fully themed one.
 		};
 		const BG_KINDS = ["color", "gradient", "image"];
-		const MATERIALS = ["solid", "translucent", "glass"];
+		const MATERIALS = ["solid", "translucent", "glass", "haze"];
 		// Edge-refraction filter id (the reference's bare <feDisplacementMap>).
 		const REFRACT_ID = "lume-appearance-refract";
 		const REFRACT_FILTER_ID = "lume-glass-refract";
@@ -125,7 +133,10 @@ window.__ModuleLoader__.load({
 				bgImageLight: pickImg(v.bgImageLight),
 				bgImageDark: pickImg(v.bgImageDark),
 				bgSurfaceAlpha: pickNum(v.bgSurfaceAlpha, DEFAULTS.bgSurfaceAlpha, 0, 100),
-				bgBlur: pickNum(v.bgBlur, DEFAULTS.bgBlur, 0, 40)
+				bgBlur: pickNum(v.bgBlur, DEFAULTS.bgBlur, 0, 40),
+				paletteTint: pickNum(v.paletteTint, DEFAULTS.paletteTint, 0, 100),
+				paneAlpha: pickNum(v.paneAlpha, DEFAULTS.paneAlpha, 40, 100),
+				debugLayers: v.debugLayers === true
 			};
 		}
 		//#endregion
@@ -177,6 +188,326 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 
+		//#region palette extraction (upload one image -> the 5 base colours x light/dark)
+		// The whole pipeline runs in the browser: the file never leaves the page,
+		// nothing is uploaded, and only the resulting hex values are stored.
+		//
+		// Why OKLab and not RGB/HSV: "dominant colour" has to mean "looks
+		// distinct" to a human. Euclidean distance in sRGB (and hue-first
+		// clustering in HSV) happily reports a stray saturated logo pixel as the
+		// main accent, because it is far from the backdrop in RGB while carrying
+		// almost none of the picture's area. OKLab is approximately perceptually
+		// uniform, so k-means there groups what an eye groups.
+		//
+		// The UI only ever needs the 5 fields the panel already exposes
+		// (accent / bg / fg per scheme; bubble and bubble-ink stay "auto" and are
+		// derived from them by buildSchemeCss). So extraction stops at those and
+		// the entire token layer keeps working untouched.
+		const PALETTE_SAMPLE_MAX = 96;
+		const PALETTE_CLUSTERS = 6;
+
+		function srgbToLinear(v) {
+			v = v / 255;
+			return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+		}
+		function linearToSrgb255(v) {
+			var s = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(Math.max(v, 0), 1 / 2.4) - 0.055;
+			return s * 255;
+		}
+		function rgbToOklab(rgb) {
+			var R = srgbToLinear(rgb.r), G = srgbToLinear(rgb.g), B = srgbToLinear(rgb.b);
+			var l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+			var m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+			var s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+			return {
+				L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+				a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+				b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+			};
+		}
+		/** OKLab -> linear sRGB floats (may leave [0,1]; the caller checks gamut). */
+		function oklabToLinearRgb(ok) {
+			var l_ = ok.L + 0.3963377774 * ok.a + 0.2158037573 * ok.b;
+			var m_ = ok.L - 0.1055613458 * ok.a - 0.0638541728 * ok.b;
+			var s_ = ok.L - 0.0894841775 * ok.a - 1.2914855480 * ok.b;
+			var l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+			return {
+				R: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+				G: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+				B: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+			};
+		}
+		function inGamut(lin) {
+			var eps = 0.0015;
+			return lin.R >= -eps && lin.R <= 1 + eps && lin.G >= -eps && lin.G <= 1 + eps && lin.B >= -eps && lin.B <= 1 + eps;
+		}
+		function chromaOf(c) { return Math.sqrt(c.a * c.a + c.b * c.b); }
+		function hueOf(c) { return Math.atan2(c.b, c.a) * 180 / Math.PI; }
+		function hueDelta(h1, h2) {
+			var d = Math.abs(((h1 - h2) % 360 + 360) % 360);
+			return d > 180 ? 360 - d : d;
+		}
+		/** Build a hex colour from OKLCH, shrinking chroma until it fits sRGB. */
+		function lchToHex(L, C, hueDeg) {
+			var rad = hueDeg * Math.PI / 180;
+			var ok = { L: Math.max(0, Math.min(1, L)), a: Math.cos(rad) * C, b: Math.sin(rad) * C };
+			for (var i = 0; i < 16; i++) {
+				if (inGamut(oklabToLinearRgb(ok))) break;
+				ok.a *= 0.88;
+				ok.b *= 0.88;
+			}
+			var lin = oklabToLinearRgb(ok);
+			return toHex({
+				r: linearToSrgb255(lin.R),
+				g: linearToSrgb255(lin.G),
+				b: linearToSrgb255(lin.B)
+			});
+		}
+		function contrastRatio(hexA, hexB) {
+			var a = relLum(hexToRgb(hexA)) + 0.05;
+			var b = relLum(hexToRgb(hexB)) + 0.05;
+			return a > b ? a / b : b / a;
+		}
+		function dist2(p, q) {
+			var dL = p.L - q.L, da = p.a - q.a, db = p.b - q.b;
+			return dL * dL + da * da + db * db;
+		}
+
+		/** Decode an uploaded file into a small ImageData-like object. */
+		function readImagePixels(file, done, fail) {
+			try {
+				var reader = new FileReader();
+				reader.onerror = function () { fail && fail("read-failed"); };
+				reader.onload = function () {
+					var url = String(reader.result || "");
+					if (!/^data:image\//i.test(url)) { fail && fail("not-image"); return; }
+					var img = new Image();
+					img.onerror = function () { fail && fail("decode-failed"); };
+					img.onload = function () {
+						try {
+							var w = img.naturalWidth || img.width;
+							var h = img.naturalHeight || img.height;
+							var scale = Math.min(1, PALETTE_SAMPLE_MAX / Math.max(w, h));
+							var cw = Math.max(1, Math.round(w * scale));
+							var ch = Math.max(1, Math.round(h * scale));
+							var canvas = document.createElement("canvas");
+							canvas.width = cw;
+							canvas.height = ch;
+							var g = canvas.getContext("2d");
+							g.drawImage(img, 0, 0, cw, ch);
+							done(g.getImageData(0, 0, cw, ch));
+						} catch (e) { fail && fail(String(e)); }
+					};
+					img.src = url;
+				};
+				reader.readAsDataURL(file);
+			} catch (e) {
+				fail && fail(String(e));
+			}
+		}
+
+		/** Keep the pixels that carry colour information. Near-black and
+		 *  near-white pixels dominate almost every photo yet say nothing about
+		 *  its palette; if filtering removes everything, fall back to all. */
+		function collectSamples(imageData) {
+			var px = imageData && imageData.data;
+			if (!px) return [];
+			var all = [];
+			var useful = [];
+			for (var i = 0; i + 3 < px.length; i += 4) {
+				if (px[i + 3] < 128) continue;
+				var lab = rgbToOklab({ r: px[i], g: px[i + 1], b: px[i + 2] });
+				all.push(lab);
+				if (lab.L > 0.05 && lab.L < 0.97) useful.push(lab);
+			}
+			return useful.length >= 12 ? useful : all;
+		}
+
+		/** Deterministic k-means in OKLab: farthest-point seeding (no RNG, so the
+		 *  same image always yields the same palette) then Lloyd iterations. */
+		function clusterSamples(samples, k) {
+			var n = samples.length;
+			if (n === 0) return [];
+			k = Math.min(k, n);
+			var mean = { L: 0, a: 0, b: 0 };
+			for (var i = 0; i < n; i++) { mean.L += samples[i].L; mean.a += samples[i].a; mean.b += samples[i].b; }
+			mean.L /= n; mean.a /= n; mean.b /= n;
+			var centers = [];
+			var first = 0, best = Infinity;
+			for (i = 0; i < n; i++) {
+				var d = dist2(samples[i], mean);
+				if (d < best) { best = d; first = i; }
+			}
+			centers.push({ L: samples[first].L, a: samples[first].a, b: samples[first].b });
+			while (centers.length < k) {
+				var pick = 0, pickD = -1;
+				for (i = 0; i < n; i++) {
+					var nearest = Infinity;
+					for (var c = 0; c < centers.length; c++) {
+						var cd = dist2(samples[i], centers[c]);
+						if (cd < nearest) nearest = cd;
+					}
+					if (nearest > pickD) { pickD = nearest; pick = i; }
+				}
+				centers.push({ L: samples[pick].L, a: samples[pick].a, b: samples[pick].b });
+			}
+			var assign = new Array(n);
+			for (var iter = 0; iter < 10; iter++) {
+				var sums = [];
+				for (c = 0; c < centers.length; c++) sums.push({ L: 0, a: 0, b: 0, n: 0 });
+				for (i = 0; i < n; i++) {
+					var bi = 0, bd = Infinity;
+					for (c = 0; c < centers.length; c++) {
+						var dd = dist2(samples[i], centers[c]);
+						if (dd < bd) { bd = dd; bi = c; }
+					}
+					assign[i] = bi;
+					sums[bi].L += samples[i].L;
+					sums[bi].a += samples[i].a;
+					sums[bi].b += samples[i].b;
+					sums[bi].n++;
+				}
+				for (c = 0; c < centers.length; c++) {
+					if (!sums[c].n) continue;
+					centers[c] = { L: sums[c].L / sums[c].n, a: sums[c].a / sums[c].n, b: sums[c].b / sums[c].n };
+				}
+			}
+			var counts = new Array(centers.length).fill(0);
+			for (i = 0; i < n; i++) counts[assign[i]]++;
+			return centers.map(function (cItem, idx) {
+				return { L: cItem.L, a: cItem.a, b: cItem.b, share: counts[idx] / n };
+			}).filter(function (cItem) { return cItem.share > 0; });
+		}
+
+		/** Lightest passing tone: walk L toward the background and stop at the
+		 *  first value that still clears the contrast target, so the result is
+		 *  the softest legible tone rather than the harshest one. */
+		function solveInk(bgHex, hueDeg, dark, target, chroma) {
+			var C = typeof chroma === "number" ? chroma : 0.022;
+			var hex = lchToHex(dark ? 0.96 : 0.12, C, hueDeg);
+			var step, from, to;
+			if (dark) { from = 0.72; to = 0.99; step = 0.01; }
+			else { from = 0.52; to = 0.06; step = -0.01; }
+			for (var L = from; dark ? L <= to : L >= to; L += step) {
+				var candidate = lchToHex(L, C, hueDeg);
+				if (contrastRatio(candidate, bgHex) >= target) return candidate;
+			}
+			return hex;
+		}
+
+		/** Clusters -> the 5 panel fields for both schemes.
+		 *  `tint` (0..100) is the user's "background tint strength": taste about
+		 *  how coloured a full-page background may look varies, so it is a knob
+		 *  rather than a constant. 35 ≈ OKLab chroma 0.009 — a tint you can
+		 *  name, not a coloured sheet; 0 is neutral, 100 is the most this
+		 *  pipeline will ever apply. */
+		/** Clusters -> the 5 panel fields for both schemes.
+		 *
+		 *  The role model below comes from the user's own hand-tuned palettes,
+		 *  measured in OKLCH instead of guessed:
+		 *
+		 *    accent    = the most chromatic MAIN colour (a main colour is one
+		 *                with real area, so a 4% neon highlight can no longer
+		 *                beat the 35% body colour)
+		 *    bg        = lowest saturation, in the ACCENT's hue family
+		 *    fg        = accent hue, low chroma, solved for contrast
+		 *                (reference: 15 deg from accent, 10.9:1)
+		 *    bubble    = the COMPLEMENT of the accent hue
+		 *                (reference: 173 deg away; blue accent -> peach bubble)
+		 *    bubbleInk = a tone in the bubble's own family, one step darker in
+		 *                light / lighter in dark (reference: 18 deg from bubble,
+		 *                7.4:1)
+		 *
+		 *  Lightness targets come from the same reference: accent 0.573/0.541,
+		 *  bg 0.965/0.34, bubble 0.89/0.58.
+		 *
+		 *  `tint` (0..100) is the background tint strength: 0 is neutral, 100 is
+		 *  the most this pipeline will ever apply. How coloured a full-page
+		 *  background may look is taste, so it stays a knob.
+		 */
+		function derivePalette(clusters, tint) {
+			if (!clusters || !clusters.length) return null;
+			var strength = typeof tint === "number" && isFinite(tint) ? Math.max(0, Math.min(100, tint)) : 25;
+			var sorted = clusters.slice().sort(function (x, y) { return y.share - x.share; });
+
+			// 1. accent = most chromatic MAIN colour.
+			var main = sorted.filter(function (c) { return c.share >= 0.08; });
+			if (main.length < 2) main = sorted.slice(0, Math.min(3, sorted.length));
+			var accentPick = null;
+			var bestChroma = 0;
+			for (var i = 0; i < main.length; i++) {
+				var cc = chromaOf(main[i]);
+				if (cc > bestChroma) { bestChroma = cc; accentPick = main[i]; }
+			}
+			var accentFromImage = !!(accentPick && bestChroma >= 0.03);
+			var accentHue = accentFromImage ? hueOf(accentPick) : (hueOf(sorted[0]) + 32);
+			var accentChroma = accentFromImage ? Math.max(0.10, Math.min(0.20, bestChroma * 1.15)) : 0.12;
+
+			// 2. background: lowest saturation, in the accent's hue family. Chroma
+			//    stays tiny because it covers the whole page (the plugin's own
+			//    neutral defaults are ~0.004).
+			var bgChromaLight = 0.002 + 0.020 * strength / 100;
+			var bgChromaDark = 0.004 + 0.034 * strength / 100;
+			var bgLight = lchToHex(0.965, bgChromaLight, accentHue);
+			var bgDark = lchToHex(0.34, bgChromaDark, accentHue);
+
+			// 3. accent pair.
+			var accentLight = lchToHex(0.573, accentChroma, accentHue);
+			var accentDark = lchToHex(0.541, accentChroma * 0.84, accentHue);
+
+			// 4. foreground: same family as the accent, solved for contrast.
+			var fgLight = solveInk(bgLight, accentHue, false, 10, 0.060);
+			var fgDark = solveInk(bgDark, accentHue, true, 7.5, 0.070);
+
+			// 5. bubble: the complement of the accent, rotated slightly warm. The
+			//    reference palettes are 173 deg (light) and 130 deg (dark) off the
+			//    accent, i.e. 7 deg and 50 deg toward red: a pure complement at
+			//    mid-dark lightness lands in the yellow-green zone and reads as
+			//    olive (#91763f) instead of the intended terracotta (#A86F5C).
+			var bubbleHueLight = accentHue + 180 - 7;
+			var bubbleHueDark = accentHue + 180 - 50;
+			var bubbleChroma = Math.max(0.030, Math.min(0.080, accentChroma * 0.35));
+			var bubbleLight = lchToHex(0.89, bubbleChroma, bubbleHueLight);
+			var bubbleDark = lchToHex(0.58, Math.min(0.090, bubbleChroma * 1.15), bubbleHueDark);
+
+			// 6. bubble ink: one step inside the bubble's own family, 18 deg
+			//    warmer than the bubble. This token also paints the composer
+			//    input text, so it has to stay readable; the dark reference sits
+			//    at only 2.0:1, which cannot be shipped.
+			var bubbleInkLight = solveInk(bubbleLight, bubbleHueLight - 18, false, 7, 0.035);
+			var bubbleInkDark = solveInk(bubbleDark, bubbleHueDark - 18, true, 4.5, 0.040);
+
+			var swatches = sorted.slice(0, 5).map(function (c) {
+				return { hex: lchToHex(c.L, Math.max(chromaOf(c), 0.008), hueOf(c)), share: c.share };
+			});
+
+			return {
+				accentLight: accentLight,
+				bgLight: bgLight,
+				fgLight: fgLight,
+				bubbleLight: bubbleLight,
+				bubbleInkLight: bubbleInkLight,
+				accentDark: accentDark,
+				bgDark: bgDark,
+				fgDark: fgDark,
+				bubbleDark: bubbleDark,
+				bubbleInkDark: bubbleInkDark,
+				swatches: swatches,
+				accentFromImage: accentFromImage
+			};
+		}		/** Sample + cluster only: the UI keeps this so the tint slider can
+		 *  re-derive a preview without decoding the picture again. */
+		function extractClusters(imageData) {
+			var samples = collectSamples(imageData);
+			if (!samples.length) return null;
+			return clusterSamples(samples, PALETTE_CLUSTERS);
+		}
+
+		function extractPalette(imageData, tint) {
+			return derivePalette(extractClusters(imageData), tint);
+		}
+		//#endregion
+
 		//#region CSS generation
 		function declLines(pairs, important) {
 			return pairs.map(function (pair) {
@@ -218,9 +549,25 @@ window.__ModuleLoader__.load({
 			var bubbleInk = normHex(s.bubbleInk, null) || inkOf(hexToRgb(bubble));
 
 			// C. translucent surfaces while a gradient/image backdrop is on.
+			// Two tiers, on purpose: the page backdrop follows the user's slider,
+			// but every surface that carries text gets a floor (PANEL_ALPHA_FLOOR).
+			// The floor only raises alpha — a slider value above it still wins.
 			var translucent = s.bgKind !== "color" && s.surfaceAlpha < 100;
-			function surf(v) {
-				return translucent ? "color-mix(in srgb, " + v + " " + s.surfaceAlpha + "%, transparent)" : v;
+			var panelAlpha = Math.max(s.surfaceAlpha, PANEL_ALPHA_FLOOR);
+			function mixA(v, alpha) {
+				return translucent ? "color-mix(in srgb, " + v + " " + alpha + "%, transparent)" : v;
+			}
+			/** Surfaces that carry text: cards, menus, settings, inputs, sidebars. */
+			function surf(v) { return mixA(v, panelAlpha); }
+			/** The page backdrop only — the one surface the slider drives. */
+			function surfBase(v) { return mixA(v, s.surfaceAlpha); }
+			/** Code blocks read as cards, not panels: one tier softer than a panel. */
+			function softSurf(v) { return mixA(v, Math.max(s.surfaceAlpha, PANEL_ALPHA_FLOOR - 10)); }
+			/** Borders over a wallpaper need more contrast to stay visible.
+			 *  Rounded to 2 decimals: 0.05 * 1.8 must not leak "0.09000000000000001"
+			 *  into the stylesheet. */
+			function borderA(a) {
+				return translucent ? Math.min(0.6, Math.round(a * 1.8 * 100) / 100) : a;
 			}
 
 			var key = [
@@ -244,7 +591,7 @@ window.__ModuleLoader__.load({
 				["--dsw-alias-state-business-primary", s.accent]
 			];
 			var rest = [
-				["--dsw-alias-bg-base", surf(s.bg)],
+				["--dsw-alias-bg-base", surfBase(s.bg)],
 				["--dsw-alias-bg-layer-1", surf(layer1)],
 				["--dsw-alias-bg-layer-2", surf(layer2)],
 				["--dsw-alias-bg-layer-3", surf(layer3)],
@@ -260,18 +607,18 @@ window.__ModuleLoader__.load({
 				["--dsw-alias-label-tertiary", labelTertiary],
 				["--dsw-alias-label-caption", labelCaption],
 				["--dsw-alias-label-dimmed", labelDimmed],
-				["--dsw-alias-border-l1", rgba(borderInk, 0.05)],
-				["--dsw-alias-border-l2", rgba(borderInk, 0.10)],
-				["--dsw-alias-border-l3", rgba(borderInk, 0.14)],
-				["--dsw-alias-border-l4", rgba(borderInk, 0.18)],
+				["--dsw-alias-border-l1", rgba(borderInk, borderA(0.05))],
+				["--dsw-alias-border-l2", rgba(borderInk, borderA(0.10))],
+				["--dsw-alias-border-l3", rgba(borderInk, borderA(0.14))],
+				["--dsw-alias-border-l4", rgba(borderInk, borderA(0.18))],
 				["--dsw-alias-button-contrast-fill", labelPrimary],
 				["--dsw-alias-interactive-bg-hover", rgba(accent, dark ? 0.08 : 0.07)],
 				["--dsw-alias-interactive-bg-hover-solid", surf(layer1)],
 				["--dsw-alias-interactive-bg-hover-accent", rgba(accent, dark ? 0.16 : 0.12)],
 				["--dsw-alias-interactive-bg-active", rgba(accent, dark ? 0.22 : 0.16)],
 				["--dsw-alias-state-business-tertiary", dark ? surf(layer2) : surf(toHex(mix(accent, bg, 0.9)))],
-				["--dsw-alias-markdown-code-block", dark ? surf(toHex(darken(bg, 0.15))) : surf(layer2)],
-				["--dsw-alias-markdown-code-block-banner", dark ? surf(toHex(darken(bg, 0.10))) : surf(layer1)],
+				["--dsw-alias-markdown-code-block", softSurf(dark ? toHex(darken(bg, 0.15)) : layer2)],
+				["--dsw-alias-markdown-code-block-banner", softSurf(dark ? toHex(darken(bg, 0.10)) : layer1)],
 				["--dsw-alias-markdown-inline-code", surf(layer1)],
 				["--dsw-alias-markdown-code-segment-selected", surf(layer2)],
 				["--dsw-alias-markdown-code-segment-unselected", dark ? surf(toHex(darken(bg, 0.15))) : surf(layer2)],
@@ -286,18 +633,99 @@ window.__ModuleLoader__.load({
 				["--dsw-alias-toast-bg", dark ? surf(layer2) : surf(toHex(mix(fg, bg, 0.20)))],
 				["--dsw-specific-menu", surf(layer3)],
 				["--dsw-specific-selector", surf(layer3)],
-				["--dsw-specific-sidebar-fill", dark ? surf(toHex(darken(bg, 0.15))) : surf(layer1)],
+				["--dsw-specific-sidebar-fill", dark ? surfBase(toHex(darken(bg, 0.15))) : surfBase(layer1)],
 				["--dsw-specific-sidebar-nav-item-active-accent", surf(layer3)],
 				["--dsw-specific-sidebar-nav-item-active", surf(layer2)],
 				["--dsw-specific-sidebar-nav-item-hover", surf(layer1)],
 				["--dsw-specific-tip", surf(layer3)],
 				["--dsw-specific-input-major", surf(layer1)],
 				["--dsw-specific-bubble", bubble],
-				["--dsw-specific-bubble-highlight", bubbleHl]
+				["--dsw-specific-bubble-highlight", bubbleHl],
+				// The dock panel (right sidebar: file preview) paints NO background of
+				// its own — DSH leaves it transparent so the wallpaper shows through.
+				// That reads fine next to the conversation, but on a phone the same
+				// panel slides OVER the chat and its text sits on the chat's text.
+				// NOTE: the light branch must go through toHex too — `bg` is an RGB
+				// object here, and interpolating it wrote "[object Object]" into the
+				// stylesheet, which the browser drops as an invalid value.
+				["--lume-pane-panel", mixA(toHex(dark ? darken(bg, 0.06) : bg), panelAlpha)],
+				["--lume-pane-solid", mixA(toHex(dark ? darken(bg, 0.06) : bg), Math.round(s.paneAlpha))]
 			];
-			return selector + " {\n" + declLines(key, true) + "\n" + declLines(rest, true) + "\n}";
+			// Container coverage, always on since 1.0.0. Everything here is
+			// DERIVED from the same five colours — never a hard-coded literal — so it
+			// follows any palette change and can be switched off without residue.
+			// Deliberately NOT included: state-error / warn / success / idle (they
+			// carry meaning, not style) and the `--dsw-static-*` ramp (everything is
+			// computed from it; overriding it breaks unrelated derivations).
+			var ext = [
+				// containers: cards, tiles, menus, the fourth surface layer
+				["--dsw-alias-card-fill", surf(layer1)],
+				["--dsw-alias-card-fill-hover", surf(layer2)],
+				["--dsw-alias-card-tile-fill", surf(layer2)],
+				["--dsw-alias-settings-card-fill", surf(layer1)],
+				["--dsw-alias-settings-card-stroke", rgba(borderInk, borderA(0.10))],
+				["--dsw-alias-menu-surface-fill", surf(layer3)],
+				["--dsw-alias-bg-layer-4", surf(layer3)],
+				["--dsw-alias-bg-l1", surf(layer1)],
+				["--dsw-alias-bg-l2", surf(layer2)],
+				["--dsw-alias-fill-l1", surf(layer1)],
+				["--dsw-alias-fill-l2", surf(layer2)],
+				["--dsw-alias-fill-tsp-secondary", rgba(layer2, 0.60)],
+				// text hierarchy, links, icons
+				["--dsw-alias-link", s.accent],
+				["--dsw-alias-label-on-color", accentInk],
+				["--dsw-alias-label-quaternary", labelDimmed],
+				["--dsw-alias-label-primary-bluish", labelPrimary],
+				["--dsw-alias-menu-icon", labelSecondary],
+				// The hovercard ships a near-black background by default (850 on the
+				// ramp). Recolouring only its labels left dark text on that dark box —
+				// unreadable in light mode. Paint the box too, so it reads as the same
+				// surface family as menus.
+				["--dsw-alias-hovercard-bg", surf(layer3)],
+				["--dsw-alias-hovercard-label-primary", labelPrimary],
+				["--dsw-alias-hovercard-label-secondary", labelSecondary],
+				["--dsw-alias-hovercard-label-tertiary", labelTertiary],
+				// borders and separators
+				["--dsw-alias-border-selected", rgba(accent, borderA(0.45))],
+				["--dsw-alias-separator-primary", rgba(borderInk, borderA(0.08))],
+				["--dsw-alias-border-inverted", rgba(fg, 0.18)],
+				// secondary buttons and interaction states
+				["--dsw-alias-button-info-fill", s.accent],
+				["--dsw-alias-button-info-hover", accentHover],
+				["--dsw-alias-button-floating-fill", surf(layer2)],
+				["--dsw-alias-button-floating-hover", surf(layer3)],
+				["--dsw-alias-button-ghost-active-fill", rgba(accent, 0.14)],
+				["--dsw-alias-button-ghost-active-hover", rgba(accent, 0.10)],
+				["--dsw-alias-button-ghost-active-border", rgba(accent, 0.35)],
+				["--dsw-alias-button-elevated-fill", surf(layer2)],
+				["--dsw-alias-button-tool-bar-fill", rgba(bg, 0.55)],
+				["--dsw-alias-button-tool-bar-hover", rgba(bg, 0.65)],
+				// sidebar: tint, its glass layer, the edge washes
+				["--dsw-specific-sidebar-glass-fill", rgba(bg, dark ? 0.58 : 0.72)],
+				["--dsw-specific-sidebar-glass-hover", rgba(bg, dark ? 0.68 : 0.82)],
+				["--dsw-specific-sidebar-glass-collapsed-fill", rgba(bg, dark ? 0.72 : 0.88)],
+				["--dsw-specific-sidebar-glass-collapsed-hover", rgba(bg, dark ? 0.80 : 0.94)],
+				["--dsw-specific-sidebar-right-flash", accentDim]
+			];
+			var body = declLines(key, true) + "\n" + declLines(rest, true);
+			if (ext.length) body += "\n" + declLines(ext, true);
+			var out = selector + " {\n" + body + "\n}";
+			return out;
 		}
 		function quoteFont(name) { return '"' + name.replace(/"/g, "") + '"'; }
+		// The docked panel (file preview) is painted by DSH with
+		// `background: var(--dsw-alias-bg-base)` — the PAGE-backdrop tier — so it
+		// follows the 背景层不透明度 slider and gets very see-through. Desktop keeps
+		// that look (the wallpaper behind it is the point); only the narrow layout,
+		// where the panel slides over the conversation, swaps in a solid surface.
+		function buildPaneCss() {
+			return [
+				"/* E-pane. 窄屏时右侧面板会盖在对话上，换成实心表面 */",
+				"@media (max-width: " + NARROW_BREAKPOINT_PX + "px) {",
+				"  [data-dockkit-pane] { background-color: var(--lume-pane-solid) !important; }",
+				"}"
+			].join("\n");
+		}
 		function buildFontCss(cfg) {
 			var latin = cfg.latinFont ? quoteFont(cfg.latinFont) + ", " : "";
 			var cjk = cfg.cjkFont ? quoteFont(cfg.cjkFont) + ", " : "";
@@ -312,16 +740,39 @@ window.__ModuleLoader__.load({
 				+ "  --ds-font-family-code: " + code + " !important;\n"
 				+ "}";
 		}
+		// A. user-bubble selector, shared by the ink, material and refraction layers.
+		// DSH 0.2.x paints a user message with TWO independent Bubble components,
+		// both `ui-primitives` UserMessageBubble (`({className, ...rest}) =>
+		// <div {...rest} className={cx(styles.bubble, className)} />`):
+		//
+		//   1. `ui-chat` MessageItem renders it with an explicit hook,
+		//      `data-message-bubble`, inside `.userRow > .userStack`;
+		//   2. `ui-user-questions` QuestionReplyView renders the same component
+		//      for an answer to an `ask_user_question` card, WITHOUT the hook,
+		//      inside `<div data-question-reply={callId} data-reply-outcome=…>`.
+		//
+		// Covering only (1) is why glass and bubble ink looked "not applied"
+		// while every other theme colour followed: in a session full of
+		// questions, most bubbles on screen are (2).
+		//
+		// The hashed `_bubble_<hash>` class stays as the fallback for releases
+		// without either hook, scoped under `.userRow`/`.userStack` so the
+		// tooltip bubble (`_bubble_<other-hash>`) and the goal command echo keep
+		// their own look.
+		//
+		// `:not([class*="_bubbleWidth"])` matters: the question-reply row wraps
+		// its bubble in `.<hash>_bubbleWidth`, whose class CONTAINS `_bubble`.
+		// Painting that wrapper put a faint right-angled fill outside the rounded
+		// bubble (the wrapper has no radius) and stacked a second translucent
+		// layer on top of the bubble's own, so the ask bubble read as a different
+		// opacity than a normal message bubble.
+		var USER_BUBBLE_SEL = "[data-message-bubble], [data-question-reply] [class*=\"_bubble\"]:not([class*=\"_bubbleWidth\"]), [class*=\"_userRow\"] [class*=\"_bubble\"]:not([class*=\"_bubbleWidth\"]), [class*=\"_userStack\"] [class*=\"_bubble\"]:not([class*=\"_bubbleWidth\"])";
 		// A. user-bubble text ink (the bubble token above already owns its fill).
 		function buildBubbleInkCss() {
-			// Match the real user-bubble chain emitted by MessageItem.tsx
-			// (`.userRow > .userStack > .bubble`). The old `[data-pane="conversation"]`
-			// prefix never matched: that attribute does not exist in the client
-			// bundle, so the rule was dead. Scoping to `.userRow`/`.userStack`
-			// leaves the tooltip (ui-primitives) and goal-input (ui-goal) `.bubble`
-			// elements untouched, and does not touch assistant messages. Plain runs
-			// inside inherit this colour; reference chips keep their own accent.
-			var sel = "[class*=\"_userRow\"] [class*=\"_bubble\"], [class*=\"_userStack\"] [class*=\"_bubble\"]";
+			// Plain runs inside inherit this colour; reference chips keep their own
+			// accent. The primitives rule sets `color: var(--dsw-alias-label-primary)`
+			// on the same element without `!important`, so this wins.
+			var sel = USER_BUBBLE_SEL;
 			return [
 				"/* A. user-bubble text ink (contrast against --dsw-specific-bubble) */",
 				sel + " {",
@@ -341,7 +792,32 @@ window.__ModuleLoader__.load({
 				"}"
 			].join("\n");
 		}
-		// E-refract (WO-38j): edge-only refraction via a displacement map on the
+		// F. composer send button follows the accent.
+		// ui-conversation paints its send circle (`InputBar.module.css` .primary)
+		// with the fixed info-fill pair — `--dsw-alias-button-info-fill` and
+		// `-hover`, i.e. DeepSeek blue 500/400 — plus an on-color glyph. Those
+		// are deliberately NOT button-primary tokens, so the ordinary accent
+		// tokens never reached the button and changing the accent left it
+		// unchanged in both schemes. Scoped here instead of redefining the info
+		// tokens globally: other info buttons keep their own meaning, and the
+		// material rules emitted after this one still win in glass/translucent
+		// mode (same specificity, later wins).
+		function buildSendAccentCss() {
+			var sel = "[data-composer-seat] button[class*=\"_primary\"]";
+			return [
+				"/* F. send button = accent (material rules below still win) */",
+				sel + " {",
+				"  background: var(--lume-accent) !important;",
+				"  color: var(--lume-accent-ink) !important;",
+				"}",
+				"@media (hover: hover) {",
+				"  " + sel + ":hover:not(:disabled) {",
+				"    background: var(--lume-accent-hover) !important;",
+				"  }",
+				"}"
+			].join("\n");
+		}
+
 		// glass element's OWN backdrop-filter (samples the page, never the text). The
 		// map is a capsule/rounded-rect SDF with a FIXED-PIXEL-WIDTH edge band, so the
 		// refraction band thickness is identical for short and long/multi-line
@@ -354,6 +830,17 @@ window.__ModuleLoader__.load({
 		const REFRACT_SCALE_PX = 25;
 		const REFRACT_MARGIN_PX = 20;
 		const REFRACT_ZOOM = 0.22;        // zoom/lens strength (fraction)
+		// haze (弥散玻璃): the diffuse band inside the bubble edge. 14 = the
+		// refraction band (10) + 4, measured from the home build's cheat sheet.
+		const HAZE_BAND_PX = 14;
+		// Lowest alpha a surface that CARRY TEXT may take while a wallpaper is on.
+		// At 58% the settings panel and the file-preview frame sat straight over
+		// the image and their text became unreadable, so panels get a floor while
+		// the page backdrop still follows the slider.
+		const PANEL_ALPHA_FLOOR = 80;
+		// Width at which the right dock panel overlays the conversation instead of
+		// sitting beside it, so the panel needs a real surface there.
+		const NARROW_BREAKPOINT_PX = 900;
 		// Only Blink can resolve an SVG url() filter inside backdrop-filter; on
 		// other engines (Safari/WebKit, Firefox) we skip it so the base
 		// blur()+saturate() glass is kept instead of losing the whole declaration.
@@ -428,15 +915,29 @@ window.__ModuleLoader__.load({
 			return h.toString(36);
 		}
 		var GLASS_SELECTORS = [
-			"[class*=\"_userRow\"] [class*=\"_bubble\"]",
-			"[class*=\"_userStack\"] [class*=\"_bubble\"]",
+			USER_BUBBLE_SEL,
 			"[data-composer-seat] button[class*=\"_primary\"]"
 		];
-		function collectGlassEls() {
+		/** Which elements a material applies to, and WHICH material asked for them:
+		 *  glass gets an inline backdrop-filter, haze gets an inline
+		 *  `--lume-haze-filter` variable (so its CSS fallback still works). */
+		function collectMaterialEls(cfg) {
+			var mapping = [
+				{ sel: USER_BUBBLE_SEL, material: cfg.bubbleMaterial },
+				{ sel: "[data-composer-seat] button[class*=\"_primary\"]", material: cfg.sendMaterial }
+			];
 			var out = [];
-			for (var i = 0; i < GLASS_SELECTORS.length; i++) {
-				var nodes = document.querySelectorAll(GLASS_SELECTORS[i]);
-				for (var j = 0; j < nodes.length; j++) out.push(nodes[j]);
+			var seen = [];
+			for (var i = 0; i < mapping.length; i++) {
+				var want = mapping[i].material;
+				if (want !== "glass" && want !== "haze") continue;
+				var nodes = document.querySelectorAll(mapping[i].sel);
+				for (var j = 0; j < nodes.length; j++) {
+					var node = nodes[j];
+					if (seen.indexOf(node) !== -1) continue;
+					seen.push(node);
+					out.push({ el: node, material: want });
+				}
 			}
 			return out;
 		}
@@ -458,7 +959,8 @@ window.__ModuleLoader__.load({
 			return "<svg aria-hidden=\"true\" focusable=\"false\" width=\"0\" height=\"0\" style=\"position:absolute;left:0;top:0;overflow:hidden\"><defs>" + body + "</defs></svg>";
 		}
 		function hasGlassTarget(cfg) {
-			return cfg.bubbleMaterial === "glass" || cfg.sendMaterial === "glass";
+			return cfg.bubbleMaterial === "glass" || cfg.sendMaterial === "glass" ||
+				cfg.bubbleMaterial === "haze" || cfg.sendMaterial === "haze";
 		}
 		// E. material (v3/v4/v5): user bubble + send button.
 		// Targets are scoped so assistant bubbles, tooltips and the goal bubble
@@ -488,7 +990,7 @@ window.__ModuleLoader__.load({
 		// ::after ring whose backdrop-filter blurs only the outer ~3px. Neutral
 		// white/black only, no chromatic split, still static.
 		function buildMaterialCss(cfg) {
-			var bubbleSel = "[class*=\"_userRow\"] [class*=\"_bubble\"], [class*=\"_userStack\"] [class*=\"_bubble\"]";
+			var bubbleSel = USER_BUBBLE_SEL;
 			var sendSel = "[data-composer-seat] button[class*=\"_primary\"]";
 			var targets = [
 				{ sel: bubbleSel, bg: "var(--dsw-specific-bubble)", material: cfg.bubbleMaterial },
@@ -534,10 +1036,21 @@ window.__ModuleLoader__.load({
 					"  backdrop-filter: blur(" + blurPx + "px) saturate(1.4) !important;",
 					"  border: 0 !important;",
 					"  box-shadow: " + edge + " !important;",
+					// ::before rim layer (the non-Blink fallback) anchors to the box.
+					"  position: relative !important;",
 					"}"
 				].join("\n");
 			}
 			var parts = [];
+			// Each alternative of a comma-joined selector needs BOTH scheme
+			// prefixes; concatenating the whole list after one prefix used to
+			// leave the 2nd/3rd alternatives unprefixed (a global rule leak).
+			function bothSchemes(sel) {
+				return sel.split(",").map(function (s) {
+					var one = s.trim();
+					return "body:not([data-ds-dark-theme]) " + one + ", body[data-ds-dark-theme] " + one;
+				}).join(", ");
+			}
 			targets.forEach(function (t) {
 				if (t.material === "translucent") {
 					parts.push("/* E. translucent: semi-transparent fill, no blur */");
@@ -546,6 +1059,56 @@ window.__ModuleLoader__.load({
 					parts.push("}");
 				}
 			});
+
+			// E-haze (弥散玻璃, from the home build's cheat sheet): a solid centre
+			// plus a uniform diffuse band inside the edge. The refraction filter is
+			// delivered through the `--lume-haze-filter` variable, so the ENGINE
+			// picks the fallback: where an SVG url() cannot live inside
+			// backdrop-filter the variable is simply never set and the declared
+			// fallback (blur + saturate) applies. That is what makes haze degrade
+			// gracefully on iOS/Safari without any UA sniffing.
+			var HAZE_STOPS = "transparent 0, #000 " + HAZE_BAND_PX + "px, #000 calc(100% - " + HAZE_BAND_PX + "px), transparent 100%";
+			function hazeRule(scheme, sel, bg, edge, alpha) {
+				return [
+					scoped(scheme, sel, "") + " {",
+					"  background: transparent !important;",
+					"  position: relative !important;",
+					"  isolation: isolate !important;",
+					"  border: 0 !important;",
+					"  box-shadow: " + edge + " !important;",
+					"  -webkit-backdrop-filter: var(--lume-haze-filter, blur(" + blurPx + "px) saturate(1.35)) !important;",
+					"  backdrop-filter: var(--lume-haze-filter, blur(" + blurPx + "px) saturate(1.35)) !important;",
+					"}",
+					scoped(scheme, sel, "::before") + " {",
+					"  content: \"\" !important;",
+					"  position: absolute !important;",
+					"  inset: 0 !important;",
+					"  border-radius: inherit !important;",
+					"  z-index: -1 !important;",
+					"  background: " + fill(bg, alpha) + " !important;",
+					"  -webkit-mask-image: linear-gradient(to right, " + HAZE_STOPS + "), linear-gradient(to bottom, " + HAZE_STOPS + ") !important;",
+					"  -webkit-mask-composite: source-in;",
+					"  mask-image: linear-gradient(to right, " + HAZE_STOPS + "), linear-gradient(to bottom, " + HAZE_STOPS + ") !important;",
+					"  mask-composite: intersect;",
+					"}"
+				].join("\n");
+			}
+			var hazeTargets = targets.filter(function (t) { return t.material === "haze"; });
+			if (hazeTargets.length) {
+				parts.push("/* E-haze. 实色中心 + 等宽弥散带；折射走 --lume-haze-filter，不支持时自动落到纯模糊 */");
+				hazeTargets.forEach(function (t) {
+					parts.push(hazeRule("body:not([data-ds-dark-theme])", t.sel, t.bg, EDGE_LIGHT, alphaLight(cfg.glassAlpha)));
+					parts.push(hazeRule("body[data-ds-dark-theme]", t.sel, t.bg, EDGE_DARK, alphaDark(cfg.glassAlpha)));
+				});
+				// Without backdrop-filter there is no blur to diffuse; a hollow ring
+				// would read as a broken border, so fall back to a plain solid fill.
+				parts.push("@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {");
+				hazeTargets.forEach(function (t) {
+					parts.push("  " + bothSchemes(t.sel) + " { background: " + fill(t.bg, alphaLight(cfg.glassAlpha)) + " !important; }");
+				});
+				parts.push("}");
+			}
+
 			var glassTargets = targets.filter(function (t) { return t.material === "glass"; });
 			if (glassTargets.length) {
 				parts.push("/* E. liquid glass v10 (WO-38g): Shuding edge refraction on the element's own backdrop-filter (samples the page, not the text) + our glassBlur/glassAlpha */");
@@ -553,6 +1116,38 @@ window.__ModuleLoader__.load({
 					parts.push(glassRule("body:not([data-ds-dark-theme])", t.sel, t.bg, EDGE_LIGHT, alphaLight(cfg.glassAlpha)));
 					parts.push(glassRule("body[data-ds-dark-theme]", t.sel, t.bg, EDGE_DARK, alphaDark(cfg.glassAlpha)));
 				});
+				// 0.5.1: on engines that cannot resolve url() inside backdrop-filter the
+				// refraction layer degrades to a FEATHERED RIM instead of flat blur.
+				// Only ::before is used — ::after paints above the text, so its backdrop
+				// blur would smudge the characters near the edge. The mask fades the
+				// layer inward (18px) with a nonlinear stop so the strength ramps down
+				// instead of ending in a hard band.
+				if (!refractionSupported()) {
+					// Peak alpha is .88, not 1: a fully opaque stop at the very edge
+					// read as "too white" against a light page. brightness stays near
+					// 1 — lifting it is what made the rim glow.
+					var rimStops = "rgba(0,0,0,.88) 0, rgba(0,0,0,.45) 8px, transparent 18px";
+					var rimMask = "linear-gradient(to right, " + rimStops + "), linear-gradient(to left, " + rimStops +
+						"), linear-gradient(to bottom, " + rimStops + "), linear-gradient(to top, " + rimStops + ")";
+					var rimBlur = Math.max(8, blurPx + 9);
+					parts.push("/* E-glass-fallback. 不支持 url() 的引擎：折射层退成向内渐隐的伪折射羽化 */");
+					glassTargets.forEach(function (t) {
+						var pseudoSel = t.sel.split(",").map(function (s) { return s.trim() + "::before"; }).join(", ");
+						parts.push(pseudoSel + " {");
+						parts.push("  content: \"\" !important;");
+						parts.push("  position: absolute !important;");
+						parts.push("  inset: 0 !important;");
+						parts.push("  border-radius: inherit !important;");
+						parts.push("  pointer-events: none !important;");
+						parts.push("  -webkit-mask-image: " + rimMask + " !important;");
+						parts.push("  -webkit-mask-composite: source-over;");
+						parts.push("  mask-image: " + rimMask + " !important;");
+						parts.push("  mask-composite: add;");
+						parts.push("  -webkit-backdrop-filter: blur(" + rimBlur + "px) saturate(1.5) brightness(1.01) !important;");
+						parts.push("  backdrop-filter: blur(" + rimBlur + "px) saturate(1.5) brightness(1.01) !important;");
+						parts.push("}");
+					});
+				}
 				// WO-38s: non-Blink fallback (Safari/WebKit, Firefox). WebKit cannot
 				// resolve an SVG url() filter in backdrop-filter, so instead we add a
 				// thin MASKED backdrop band on ::after (WebKit DOES support
@@ -565,7 +1160,7 @@ window.__ModuleLoader__.load({
 				// Last resort: no backdrop-filter at all.
 				parts.push("@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {");
 				glassTargets.forEach(function (t) {
-					parts.push("  body:not([data-ds-dark-theme]) " + t.sel + ", body[data-ds-dark-theme] " + t.sel + " { background: " + fill(t.bg, alphaLight(cfg.glassAlpha)) + " !important; }");
+					parts.push("  " + bothSchemes(t.sel) + " { background: " + fill(t.bg, alphaLight(cfg.glassAlpha)) + " !important; }");
 				});
 				parts.push("}");
 			}
@@ -613,16 +1208,18 @@ window.__ModuleLoader__.load({
 				buildSchemeCss("body:not([data-ds-dark-theme])", {
 					accent: cfg.accentLight, bg: cfg.bgLight, fg: cfg.fgLight, contrast: cfg.contrastLight,
 					bubble: cfg.bubbleLight, bubbleInk: cfg.bubbleInkLight,
-					bgKind: cfg.bgKind, surfaceAlpha: cfg.bgSurfaceAlpha
+					bgKind: cfg.bgKind, surfaceAlpha: cfg.bgSurfaceAlpha, paneAlpha: cfg.paneAlpha
 				}, false),
 				buildSchemeCss("body[data-ds-dark-theme]", {
 					accent: cfg.accentDark, bg: cfg.bgDark, fg: cfg.fgDark, contrast: cfg.contrastDark,
 					bubble: cfg.bubbleDark, bubbleInk: cfg.bubbleInkDark,
-					bgKind: cfg.bgKind, surfaceAlpha: cfg.bgSurfaceAlpha
+					bgKind: cfg.bgKind, surfaceAlpha: cfg.bgSurfaceAlpha, paneAlpha: cfg.paneAlpha
 				}, true),
 				buildFontCss(cfg),
+				buildPaneCss(),
 				buildBubbleInkCss(),
 				buildComposerInkCss(),
+				buildSendAccentCss(),
 				buildMaterialCss(cfg),
 				buildBackgroundCss(cfg)
 			].join("\n");
@@ -678,17 +1275,27 @@ window.__ModuleLoader__.load({
 			var container = document.getElementById(REFRACT_ID);
 			var prev = refractApplied;
 			refractApplied = [];
+			function clearRx(el) {
+				try {
+					el.style.removeProperty("backdrop-filter");
+					el.style.removeProperty("-webkit-backdrop-filter");
+					el.style.removeProperty("--lume-haze-filter");
+				} catch (e) {}
+				el.__lumeRefractVal = "";
+				el.__lumeHazeVal = "";
+				el.__lumeMatApplied = "";
+			}
 			if (!hasGlassTarget(cfg) || !refractionSupported()) {
-				for (var p = 0; p < prev.length; p++) { try { prev[p].style.removeProperty("backdrop-filter"); prev[p].style.removeProperty("-webkit-backdrop-filter"); prev[p].__lumeRefractVal = ""; } catch (e) {} }
+				for (var p = 0; p < prev.length; p++) clearRx(prev[p]);
 				if (container && container.parentNode) container.parentNode.removeChild(container);
 				lastRefractSig = "";
 				return;
 			}
 			var blurPx = Math.round(cfg.glassBlur);
-			var els = collectGlassEls();
+			var els = collectMaterialEls(cfg);
 			var seen = {}, filters = [], sig = [];
 			for (var k = 0; k < els.length; k++) {
-				var el = els[k];
+				var el = els[k].el;
 				var W = el.offsetWidth || 0, H = el.offsetHeight || 0;
 				if (W < 8 || H < 8) continue;
 				var rad = borderRadiusPx(el);
@@ -697,15 +1304,27 @@ window.__ModuleLoader__.load({
 				sig.push(key);
 				if (!seen[id]) { seen[id] = 1; var mp = refractMap(W, H, rad, REFRACT_BAND_PX); filters.push({ id: id, href: mp.href, scale: mp.scale, W: W, H: H }); }
 				var val = "blur(" + blurPx + "px) saturate(1.4) url(#" + id + ")";
-				if (el.__lumeRefractVal !== val) {
-					el.style.setProperty("backdrop-filter", val, "important");
-					el.style.setProperty("-webkit-backdrop-filter", val, "important");
-					el.__lumeRefractVal = val;
+				// Switching materials leaks the previous inline mechanism unless it
+				// is cleared: glass paints through `backdrop-filter`, haze through
+				// `--lume-haze-filter`.
+				if (el.__lumeMatApplied !== els[k].material) clearRx(el);
+				if (els[k].material === "haze") {
+					if (el.__lumeHazeVal !== val) {
+						el.style.setProperty("--lume-haze-filter", val, "important");
+						el.__lumeHazeVal = val;
+					}
+				} else {
+					if (el.__lumeRefractVal !== val) {
+						el.style.setProperty("backdrop-filter", val, "important");
+						el.style.setProperty("-webkit-backdrop-filter", val, "important");
+						el.__lumeRefractVal = val;
+					}
 				}
+				el.__lumeMatApplied = els[k].material;
 				refractApplied.push(el);
 			}
 			for (var q = 0; q < prev.length; q++) {
-				if (refractApplied.indexOf(prev[q]) === -1) { try { prev[q].style.removeProperty("backdrop-filter"); prev[q].style.removeProperty("-webkit-backdrop-filter"); prev[q].__lumeRefractVal = ""; } catch (e) {} }
+				if (refractApplied.indexOf(prev[q]) === -1) clearRx(prev[q]);
 			}
 			if (refractRO) { for (var r = 0; r < els.length; r++) { try { refractRO.observe(els[r]); } catch (e) {} } }
 			sig.sort();
@@ -723,24 +1342,44 @@ window.__ModuleLoader__.load({
 
 		//#region runtime
 		function createRuntime(ctx) {
-			var binder = ctx.get("webUiSettings") || ctx.get("settingsScope");
-			if (!binder || typeof binder.bind !== "function") {
-				throw new Error("lume-appearance: settingsScope service unavailable");
+			// The settings-scope binder is OPTIONAL: 0.2.x dropped the client
+			// `settingsScope` service, and `apply` throwing here used to take the
+			// whole plugin down. Without a binder the runtime keeps the same
+			// layered model (server file < local edits) and persists through the
+			// config route instead of a settings namespace.
+			var binder = null;
+			try { binder = ctx.get("webUiSettings") || ctx.get("settingsScope"); } catch (e) { binder = null; }
+			var scope = binder && typeof binder.bind === "function"
+				? binder.bind({ namespace: NS })
+				: {
+					getSnapshot: function () { return undefined; },
+					subscribe: function () { return function () {}; },
+					set: function () {}
+				};
+			// Debounced flush of the local layer to the server config file. Below
+			// 0.2.x the settings scope already persisted each edit; from 0.2.x on,
+			// this route write is the ONLY durable layer.
+			var saveTimer = 0;
+			function scheduleSave() {
+				if (saveTimer) clearTimeout(saveTimer);
+				saveTimer = setTimeout(function () {
+					saveTimer = 0;
+					try { pushServerConfig(currentConfig(), function () {}); } catch (e) {}
+				}, 700);
 			}
-			var scope = binder.bind({ namespace: NS });
 			function snapshot() {
 				try { return scope.getSnapshot(); } catch (e) { return undefined; }
 			}
-			// Server-side config file = the default layer (loaded below). The
-			// user's explicit settings (snapshot.user) sit above it; a missing
-			// or bad file leaves this null and nothing changes.
+			// Server-side config file = the default layer (loaded below), the
+			// user's explicit settings (snapshot.user) sit above it when a
+			// settings scope exists, and the client-local edit layer sits on
+			// top of everything so an edit renders before any write settles.
 			var serverConfig = null;
 			// Client-local edit layer. It sits ABOVE the server config, so an
-			// edit renders immediately even when the settings scope is
-			// process-local / read-only (a phone page whose origin is not
-			// loopback: the scope never reaches /api and never updates). The
-			// server config stays the default layer; persisting across devices
-			// is done by 「一键适配」 -> POST /api/lume-appearance/config.
+			// edit renders immediately on every page, including one whose
+			// edits cannot be persisted right away. Persisting across devices
+			// is done by the debounced POST below or by 「一键适配」, both to
+			// /api/lume-appearance/config.
 			var localConfig = {};
 			var localListeners = [];
 			function notifyLocal() {
@@ -855,8 +1494,30 @@ window.__ModuleLoader__.load({
 						var write = scope.set(key, value);
 						if (write && typeof write.catch === "function") write.catch(function () {});
 					} catch (e) { console.error("[lume-appearance] set " + key + " failed", e); }
+					// 3. Durable host persistence for releases without a settings
+					//    scope: one debounced write of the whole config, so a burst
+					//    of slider moves still costs a single POST.
+					scheduleSave();
+				},
+				// Apply a whole palette in one pass: one render, one notification,
+				// one debounced save — instead of N of each while a picture is
+				// being applied.
+				setMany: function (patch) {
+					if (!patch) return;
+					for (var key in patch) {
+						if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+						localConfig[key] = patch[key];
+						try {
+							var write = scope.set(key, patch[key]);
+							if (write && typeof write.catch === "function") write.catch(function () {});
+						} catch (e) {}
+					}
+					try { render(); } catch (e) { console.error("[lume-appearance] render after setMany failed", e); }
+					notifyLocal();
+					scheduleSave();
 				},
 				dispose: function () {
+					if (saveTimer) clearTimeout(saveTimer);
 					if (typeof unsubscribe === "function") unsubscribe();
 					try { if (refractObserver) refractObserver.disconnect(); } catch (e) {}
 					try { if (refractResize) window.removeEventListener("resize", refractResize); } catch (e) {}
@@ -961,7 +1622,8 @@ window.__ModuleLoader__.load({
 		var MATERIAL_OPTIONS = [
 			{ value: "solid", label: "实心（现状）" },
 			{ value: "translucent", label: "半透明（不模糊）" },
-			{ value: "glass", label: "液态玻璃（轻度模糊）" }
+			{ value: "glass", label: "液态玻璃（轻度模糊）" },
+			{ value: "haze", label: "弥散玻璃（实心中心 + 弥散带，手机上也能用）" }
 		];
 		function createSection(runtime) {
 			var h = React.createElement;
@@ -1049,6 +1711,16 @@ window.__ModuleLoader__.load({
 				var statusState = React.useState("");
 				var status = statusState[0];
 				var setStatus = statusState[1];
+				// palette-by-picture state (see the 配色图 card below)
+				var clustersState = React.useState(null);
+				var clusters = clustersState[0];
+				var setClusters = clustersState[1];
+				var tintState = React.useState(runtime.currentConfig().paletteTint);
+				var tint = tintState[0];
+				var setTint = tintState[1];
+				var palMsgState = React.useState("");
+				var palMsg = palMsgState[0];
+				var setPalMsg = palMsgState[1];
 				React.useEffect(function () {
 					var bumpFn = function () { bump(function (x) { return x + 1; }); };
 					// Follow BOTH the host scope (loopback persistence) and the
@@ -1063,11 +1735,133 @@ window.__ModuleLoader__.load({
 				var cfg = runtime.currentConfig();
 				var derivedLight = derivedBubble(cfg, false);
 				var derivedDark = derivedBubble(cfg, true);
+
+				function miniButton(label, onClick) {
+					return h("button", {
+						type: "button",
+						onClick: onClick,
+						style: {
+							height: "26px",
+							padding: "0 10px",
+							border: "1px solid var(--dsw-alias-border-l2)",
+							borderRadius: "6px",
+							background: "transparent",
+							color: "var(--dsw-alias-label-primary)",
+							cursor: "pointer",
+							font: "inherit",
+							fontSize: "12px"
+						}
+					}, label);
+				}
+				function swatchRow(label, hexes) {
+					return h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+						h("span", { style: { fontSize: "11px", width: "30px", color: "var(--dsw-alias-label-secondary)" } }, label),
+						hexes.map(function (hex, index) {
+							return h("span", { key: label + index, style: { display: "inline-flex", alignItems: "center", gap: "4px" } },
+								h("span", {
+									style: {
+										width: "24px",
+										height: "24px",
+										borderRadius: "6px",
+										background: hex,
+										border: "1px solid var(--dsw-alias-border-l2)"
+									}
+								}),
+								h("span", { style: { fontSize: "10px", fontFamily: "monospace", color: "var(--dsw-alias-label-tertiary)" } }, hex));
+						}));
+				}
+				function applyPalette(which) {
+					if (!palette) return;
+					var patch = {};
+					if (which !== "dark") {
+						patch.accentLight = palette.accentLight;
+						patch.bgLight = palette.bgLight;
+						patch.fgLight = palette.fgLight;
+						patch.bubbleLight = palette.bubbleLight;
+						patch.bubbleInkLight = palette.bubbleInkLight;
+					}
+					if (which !== "light") {
+						patch.accentDark = palette.accentDark;
+						patch.bgDark = palette.bgDark;
+						patch.fgDark = palette.fgDark;
+						patch.bubbleDark = palette.bubbleDark;
+						patch.bubbleInkDark = palette.bubbleInkDark;
+					}
+					patch.paletteTint = tint;
+					runtime.setMany(patch);
+					setPalMsg(which === "both"
+						? "已套用到明暗两套：强调/背景/前景同族，气泡取互补色"
+						: which === "light" ? "已套用到浅色主题" : "已套用到深色主题");
+				}
+				function onPalettePick(event) {
+					var file = event.target.files && event.target.files[0];
+					if (!file) return;
+					setPalMsg("正在读取图片…");
+					readImagePixels(file, function (imageData) {
+						var clustersFound = null;
+						try { clustersFound = extractClusters(imageData); } catch (error) { clustersFound = null; }
+						if (!clustersFound) { setPalMsg("这张图没有可用的颜色，换一张试试"); return; }
+						setClusters(clustersFound);
+						var probe = derivePalette(clustersFound, tint);
+						setPalMsg(probe && probe.accentFromImage
+							? "已提取。先调背景染色强度，再选套用范围"
+							: "这张图偏灰，强调色由背景色推导；可套用后再手动微调");
+					}, function (error) {
+						setPalMsg("图片读取失败：" + error);
+					});
+				}
+				// Re-derived on every render, so dragging the tint slider updates the
+				// preview live without decoding the picture again.
+				var palette = clusters ? derivePalette(clusters, tint) : null;
+				var lightPreview = palette ? [
+					palette.accentLight, palette.bgLight, palette.fgLight,
+					palette.bubbleLight, palette.bubbleInkLight
+				] : null;
+				var darkPreview = palette ? [
+					palette.accentDark, palette.bgDark, palette.fgDark,
+					palette.bubbleDark, palette.bubbleInkDark
+				] : null;
+
 				return h("div", { style: { display: "flex", flexDirection: "column", gap: "16px", padding: "4px 2px" } },
 					h("div", { style: { fontSize: "13px", lineHeight: 1.6, color: "var(--dsw-alias-label-tertiary)" } },
 						"配色、字体、气泡与背景由本插件接管，修改即时生效并跨端保持；注入优先级高于皮肤中心。"),
+					h("div", { style: CARD_STYLE },
+						h("div", { style: GROUP_TITLE_STYLE }, "配色图"),
+						h("div", { style: { fontSize: "12px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } },
+							"上传任意配色图，自动提取 5 个颜色并推导明暗两套。像素只在浏览器里读取，图片不上传、不写入配置。"),
+						h("div", { style: { display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" } },
+							h("input", { type: "file", accept: "image/*", onChange: onPalettePick, style: { fontSize: "11px" } }),
+							palette ? miniButton("两套都应用", function () { applyPalette("both"); }) : null,
+							palette ? miniButton("仅浅色", function () { applyPalette("light"); }) : null,
+							palette ? miniButton("仅深色", function () { applyPalette("dark"); }) : null,
+							palette ? miniButton("清除", function () { setClusters(null); setPalMsg(""); }) : null),
+						palette ? h("label", { style: FIELD_STYLE }, "背景染色强度 (" + tint + ")",
+							h("input", {
+								type: "range",
+								min: "0",
+								max: "100",
+								value: tint,
+								onChange: function (e) {
+									var next = Number(e.target.value);
+									setTint(next);
+									runtime.set("paletteTint", next);
+								},
+								style: { width: "180px" }
+							}),
+							h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } },
+								"0 = 完全中性；越大，背景越带图里的色调。改完需重新点「套用」。")) : null,
+						lightPreview ? swatchRow("浅", lightPreview) : null,
+						darkPreview ? swatchRow("深", darkPreview) : null,
+						lightPreview ? h("div", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } },
+							"色块顺序：强调色 / 背景色 / 前景色 / 气泡底色 / 气泡内文字色") : null,
+						palMsg ? h("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } }, palMsg) : null),
 					schemeGroup("浅色", cfg, "Light", derivedLight),
 					schemeGroup("深色", cfg, "Dark", derivedDark),
+					h("div", { style: CARD_STYLE },
+						h("div", { style: GROUP_TITLE_STYLE }, "容器与次级颜色"),
+						h("div", { style: { fontSize: "12px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } },
+							"侧边栏玻璃、卡片、菜单、链接、边框、次级按钮、浮窗底色等 39 个颜色全部由你的 5 个基色推导，没有写死的值。"
+							+ "不再提供开关 —— 半套统一的界面比全套统一更难看，而关掉之后 DSH 的冷灰会和你的配色打架。")),
 					h("div", { style: CARD_STYLE },
 						h("div", { style: GROUP_TITLE_STYLE }, "字体"),
 						fontField("lume-font-cjk", "中文字体", cfg.cjkFont, FONT_PRESETS.cjk, function (v) { runtime.set("cjkFont", v); }),
@@ -1088,9 +1882,15 @@ window.__ModuleLoader__.load({
 						cfg.bgKind === "image" ? h("div", { style: { display: "flex", gap: "22px", flexWrap: "wrap" } },
 							imageField("浅色图片", cfg.bgImageLight, function (v) { runtime.set("bgImageLight", v); }, function () { runtime.set("bgImageLight", ""); }),
 							imageField("深色图片", cfg.bgImageDark, function (v) { runtime.set("bgImageDark", v); }, function () { runtime.set("bgImageDark", ""); })) : null,
-						cfg.bgKind !== "color" ? h("div", { style: { display: "flex", gap: "18px", flexWrap: "wrap", alignItems: "flex-end" } },
-							rangeField("面板不透明度", cfg.bgSurfaceAlpha, 0, 100, function (v) { runtime.set("bgSurfaceAlpha", v); }),
-							rangeField("背景模糊(px)", cfg.bgBlur, 0, 40, function (v) { runtime.set("bgBlur", v); })) : null),
+						cfg.bgKind !== "color" ? h("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+							h("div", { style: { display: "flex", gap: "18px", flexWrap: "wrap", alignItems: "flex-end" } },
+								rangeField("背景层不透明度", cfg.bgSurfaceAlpha, 0, 100, function (v) { runtime.set("bgSurfaceAlpha", v); }),
+								rangeField("背景模糊(px)", cfg.bgBlur, 0, 40, function (v) { runtime.set("bgBlur", v); })),
+							h("div", { style: { fontSize: "11px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } },
+								"「背景层」只影响最底层的页面背景。卡片、菜单、设置面板、输入框这些有字的表面最低保持 "
+								+ PANEL_ALPHA_FLOOR + "%，免得叠在壁纸上读不清；边框在图片/渐变背景下也会自动加深。"
+								+ "窄屏（≤" + NARROW_BREAKPOINT_PX + "px）时文件预览会盖到对话上，那里固定用 "
+								+ cfg.paneAlpha + "% 的实心底色，保证能读。")) : null),
 					h("div", { style: CARD_STYLE },
 						h("div", { style: GROUP_TITLE_STYLE }, "材质（液态玻璃）"),
 						h("div", { style: { fontSize: "12px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } },
@@ -1151,12 +1951,155 @@ window.__ModuleLoader__.load({
 		//#endregion
 
 		//#region plugin
-		const inject = ["slots", "locale", "theme", "settingsScope"];
+		// 0.2.x: the client `settingsScope` service no longer exists (settings
+		// became a projection of profile Config fields), so declaring it here
+		// would leave the whole client half pending forever and the plugin
+		// would silently never apply. Persistence now goes through the
+		// plugin-private config route instead.
+		const inject = ["slots", "locale", "theme"];
 		function apply(ctx) {
-			var runtime = createRuntime(ctx);
+			var runtime;
+			try {
+				runtime = createRuntime(ctx);
+			} catch (e) {
+				// Never let the appearance layer break the page: log and give up.
+				console.error("[lume-appearance] runtime init failed", e);
+				return;
+			}
 			ctx.effect(function () {
 				return function () { runtime.dispose(); };
 			}, "lume-appearance: runtime");
+			// Diagnostic: when `debugLayers` is on, report the real element stack at a
+			// few points to the host so the docked-panel layer can be identified
+			// without guessing class names. Posts once after layout settles and again
+			// after a resize (the narrow layout is the interesting one).
+			ctx.effect(function () {
+				var armed = false;
+				var timer = 0;
+				var poll = 0;
+				function describe(el) {
+					var cs = null;
+					try { cs = window.getComputedStyle(el); } catch (e) { cs = null; }
+					var data = {};
+					try {
+						if (el.dataset) {
+							Object.keys(el.dataset).slice(0, 6).forEach(function (k) {
+								data[k] = String(el.dataset[k]).slice(0, 40);
+							});
+						}
+					} catch (e) {}
+					var rect = [0, 0, 0, 0];
+					try {
+						var r = el.getBoundingClientRect();
+						rect = [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+					} catch (e) {}
+					var tokens = {};
+					try {
+						var bs = window.getComputedStyle(document.body);
+						["--lume-pane-solid", "--lume-pane-panel", "--dsw-alias-bg-base"].forEach(function (k) {
+							tokens[k] = String(bs.getPropertyValue(k)).trim().slice(0, 60);
+						});
+					} catch (e) {}
+					return {
+						tag: el.tagName,
+						cls: (el.className && String(el.className)) ? String(el.className).slice(0, 140) : "",
+						id: el.id || "",
+						data: data,
+						rect: rect,
+						inline: String(el.getAttribute("style") || "").slice(0, 160),
+						bg: cs ? cs.backgroundColor : "",
+						bgImage: cs ? String(cs.background || "").slice(0, 120) : "",
+						img: cs ? String(cs.backgroundImage || "").slice(0, 90) : "",
+						bf: cs ? String(cs.backdropFilter || cs.webkitBackdropFilter || "") : "",
+						op: cs ? cs.opacity : "",
+						z: cs ? cs.zIndex : "",
+						tokens: tokens
+					};
+				}
+				function send() {
+					var points = {};
+					[[0.85, 0.4], [0.62, 0.55], [0.3, 0.5]].forEach(function (p, i) {
+						try {
+							var stack = document.elementsFromPoint(window.innerWidth * p[0], window.innerHeight * p[1]) || [];
+							points["p" + i] = stack.slice(0, 14).map(describe);
+						} catch (e) { points["p" + i] = [{ error: String(e).slice(0, 80) }]; }
+					});
+					// Named candidates: their rect and computed background are what decide
+					// whether the paint rule reached the element that actually overlaps.
+					var targets = [];
+					var sels = [
+						"[data-dockkit-pane]",
+						"[data-dockkit-column]",
+						"[data-dockkit-float]",
+						"[class*='rightbarCol']",
+						"[class*='acoR2W_panel']",
+						"[class*='_preview_']"
+					];
+					sels.forEach(function (sel) {
+						try {
+							var list = document.querySelectorAll(sel);
+							for (var i = 0; i < list.length && i < 3; i++) {
+								var d = describe(list[i]);
+								d.sel = sel;
+								targets.push(d);
+							}
+						} catch (e) {}
+					});
+					var media = {};
+					["(max-width: 900px)", "(max-width: 1100px)"].forEach(function (q) {
+						try { media[q] = window.matchMedia(q).matches; } catch (e) { media[q] = "err"; }
+					});
+					var body = JSON.stringify({
+						viewport: { w: window.innerWidth, h: window.innerHeight },
+						url: String(location.href).slice(0, 120),
+						media: media,
+						targets: targets,
+						points: points
+					});
+					try {
+						fetch("/api/lume-appearance/diag", {
+							method: "POST",
+							headers: { "content-type": "application/json" },
+							body: body
+						}).catch(function () {});
+					} catch (e) {}
+				}
+				function schedule(delay) {
+					if (timer) clearTimeout(timer);
+					timer = setTimeout(send, delay);
+				}
+				var onResize = function () { if (armed) schedule(700); };
+				function arm() {
+					if (armed) return;
+					armed = true;
+					schedule(1200);
+					window.addEventListener("resize", onResize);
+				}
+				// The config arrives asynchronously, so `apply` cannot read it yet:
+				// poll until the flag shows up, then arm once.
+				try { if (runtime.currentConfig().debugLayers) arm(); } catch (e) {}
+				if (!armed) {
+					var tries = 0;
+					poll = setInterval(function () {
+						tries++;
+						try {
+							if (runtime.currentConfig().debugLayers) {
+								clearInterval(poll);
+								poll = 0;
+								arm();
+								return;
+							}
+						} catch (e) {}
+						// Give up after a minute: a diagnostic must not poll forever.
+						if (tries > 100) { clearInterval(poll); poll = 0; }
+					}, 600);
+				}
+				return function () {
+					if (poll) clearInterval(poll);
+					if (timer) clearTimeout(timer);
+					window.removeEventListener("resize", onResize);
+				};
+			}, "lume-appearance: layer diagnostic");
 			try {
 				ctx.slots.inject("settings.section", function () {
 					try {
@@ -1169,8 +2112,7 @@ window.__ModuleLoader__.load({
 								return {
 									slots: ctx.get("slots"),
 									locale: ctx.get("locale"),
-									theme: ctx.get("theme"),
-									settingsScope: runtime.scope
+									theme: ctx.get("theme")
 								};
 							}
 						}, createSection(runtime));
@@ -1188,6 +2130,18 @@ window.__ModuleLoader__.load({
 		exports.NS = NS;
 		exports.apply = apply;
 		exports.inject = inject;
+		// Internal, for the offline palette tests: pure functions with no DOM or
+		// React dependency. Not part of the plugin's public surface.
+		exports.__palette = {
+			extractPalette: extractPalette,
+			extractClusters: extractClusters,
+			derivePalette: derivePalette,
+			clusterSamples: clusterSamples,
+			collectSamples: collectSamples,
+			rgbToOklab: rgbToOklab,
+			lchToHex: lchToHex,
+			contrastRatio: contrastRatio
+		};
 		return module.exports;
 	}
 });

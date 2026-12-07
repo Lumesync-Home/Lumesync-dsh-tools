@@ -1,98 +1,86 @@
 /**
- * Host half of lumesync-appearance. The browser half ships via
+ * Host half of lumesync-rainbow. The browser half ships via
  * exports["./client"] and is discovered through the package.json dsh.client
- * declaration. This half registers the `lume-appearance` settings namespace
- * with the harness settings provider so the client scope is writable and the
- * values persist server-side (cross-device), mirroring the skin-center
- * pattern (installSection fallback `register`).
+ * declaration.
  *
- * v2 (2026-09-28) adds:
- *  - bubble background / bubble ink (independent of the 4 base colors);
- *  - background colour / gradient / uploaded image dataURL / surface alpha /
- *    backdrop blur.
- *
- * v3 (2026-09-28) adds:
- *  - bubbleMaterial / sendMaterial: "solid" (default, unchanged) |
- *    "translucent" (semi-transparent, no blur) | "glass" (translucent +
- *    backdrop blur, light strength, no animation). User bubble + send button
- *    only; assistant bubble / tooltip / goal bubble are untouched.
- *
- * v4 (2026-09-28) adds:
- *  - glassAlpha (0..100, default 55): alpha of the glass fill, shared by the
- *    user bubble and send button;
- *  - the glass edge drops the uniform 1px border in favour of a layered
- *    mirror edge (bright top rim -> faint bottom rim + hairline inner ring +
- *    soft cast shadow), tuned separately for light and dark surfaces.
- *
- * v5 (2026-09-29) strengthens the glass "thickness". No new config keys: the
- * existing glassAlpha slider is now mapped per scheme in the client half
- * (light lifted, dark eased), the top rim is a brighter lit edge, the inner
- * glow turns cool in dark, and the cast shadow splits into a near + far pair.
- *
- * v6-dev (2026-09-30, work order 18) adds the SERVER-SIDE CONFIG FILE layer:
- *  - reads/writes `<plugin>/lume-appearance.config.json` (atomic write, a bad
- *    or missing file is silently ignored -> the client keeps its built-in
- *    defaults);
- *  - exposes a plugin-private route `GET|POST /api/lume-appearance/config`
- *    for the browser half. The handler never throws: on any read/write
- *    failure it answers a well-formed JSON error and stays silent.
- * The shared production plugin directory is never touched by this work; the
- * code lives only in `lumesync-appearance-dev`.
+ * v7 (2026-11-26, DSH 0.2.x migration):
+ *  - the host no longer registers a settings namespace. On 0.2.x `ctx.settings`
+ *    exposes only `configure / describe / update / replace / mutate`; the
+ *    `register` and `installSection` entry points this file used to prefer are
+ *    gone, so both branches were dead code that silently did nothing.
+ *  - `schemastery` is therefore no longer a dependency. The config shape is
+ *    documented by the client half's DEFAULTS/normalizeConfig, which is the
+ *    copy that actually validates; this half treats the file as opaque JSON.
+ *  - the remaining job is the config file layer: read/write
+ *    `<plugin>/lume-appearance.config.json` (atomic write; a bad or missing
+ *    file is silently ignored so the client keeps its built-in defaults) and
+ *    expose the plugin-private route `GET|POST /api/lume-appearance/config`.
+ *    `ctx.webServer.register` and the WebRoute contract are unchanged on 0.2.x.
+ *  - the handler never throws: on any read/write failure it answers a
+ *    well-formed JSON error and stays silent, because the Web shell must not
+ *    go down over an appearance preference.
  */
 
-import z from 'schemastery'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const NS = 'lume-appearance'
+/** Legacy config location: beside package.json. Still READ as a fallback so an
+ *  existing config keeps working, but never written again. */
+const LEGACY_CONFIG_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'lume-appearance.config.json')
 
-/** Absolute path of the server-side config file (beside package.json). */
-const CONFIG_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'lume-appearance.config.json')
+/** Absolute path of the server-side config file.
+ *
+ *  It MUST NOT live in the package directory: a tgz-installed package sits in
+ *  the package manager's store, and a reinstall or upgrade replaces that
+ *  directory wholesale — silently discarding the user's appearance settings.
+ *
+ *  `DSH_HOME` is the installation's stable per-user root, so the config goes
+ *  under `plugin-data/<package>/` there. NOTE: the DSH_* variables are injected
+ *  into tool shells, NOT into the desktop app's own process — measured on
+ *  0.4.0, where `process.env.DSH_HOME` was empty inside the Host. That made the
+ *  first version of this function fall through to the package directory and
+ *  keep losing the file on every upgrade. `os.homedir() + '.dsh'` is DSH's
+ *  documented default home, so it carries the case where the variable is
+ *  absent; the package directory remains the last resort. */
+function resolveDshHome() {
+  const fromEnv = process.env.DSH_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim()
+  try {
+    const home = homedir()
+    if (typeof home === 'string' && home.trim() !== '') return join(home.trim(), '.dsh')
+  } catch (_error) {}
+  return ''
+}
+
+function resolveConfigPath() {
+  const home = resolveDshHome()
+  if (home !== '') return join(home, 'plugin-data', 'lumesync-rainbow', 'lume-appearance.config.json')
+  return LEGACY_CONFIG_PATH
+}
+
+const CONFIG_PATH = resolveConfigPath()
+
 /** Plugin-private route the browser half reads (GET) and writes (POST). */
 const CONFIG_ROUTE = '/api/lume-appearance/config'
 /** Upper bound for one POSTed config body (the seed with a wallpaper ~130 KB). */
 const CONFIG_BODY_MAX_BYTES = 4 * 1024 * 1024
 
-const Schema = z.object({
-  accentLight: z.string().default('#7ba14f'),
-  bgLight: z.string().default('#f4f4f2'),
-  fgLight: z.string().default('#2b3440'),
-  contrastLight: z.number().default(100),
-  accentDark: z.string().default('#b9e28a'),
-  bgDark: z.string().default('#0d1117'),
-  fgDark: z.string().default('#dbe3ea'),
-  contrastDark: z.number().default(100),
-  cjkFont: z.string().default(''),
-  latinFont: z.string().default(''),
-  codeFont: z.string().default(''),
-  // A. user bubble (empty string = "auto", derived from base palette)
-  bubbleLight: z.string().default(''),
-  bubbleInkLight: z.string().default(''),
-  bubbleDark: z.string().default(''),
-  bubbleInkDark: z.string().default(''),
-  // E. material (v3): user bubble + send button. solid | translucent | glass
-  bubbleMaterial: z.string().default('solid'),
-  sendMaterial: z.string().default('solid'),
-  // E. glass fill alpha (v4): 0..100, shared by user bubble + send button
-  glassAlpha: z.number().default(55),
-  // C. background
-  bgKind: z.string().default('color'), // color | gradient | image
-  bgGradFrom: z.string().default('#1f2937'),
-  bgGradTo: z.string().default('#4b5563'),
-  bgGradAngle: z.number().default(135),
-  bgImageLight: z.string().default(''),
-  bgImageDark: z.string().default(''),
-  bgSurfaceAlpha: z.number().default(78),
-  bgBlur: z.number().default(0),
-})
-
 /** Read + parse the config file; any failure (missing, unreadable, bad JSON,
- *  non-object) yields null so the caller keeps the built-in defaults. */
+ *  non-object) yields null so the caller keeps the built-in defaults. The
+ *  legacy package-directory file is consulted only when the stable path has
+ *  nothing yet, so one upgrade does not look like a reset. */
 function readConfigFile() {
+  const fromStable = parseConfigFile(CONFIG_PATH)
+  if (fromStable !== null) return fromStable
+  return CONFIG_PATH === LEGACY_CONFIG_PATH ? null : parseConfigFile(LEGACY_CONFIG_PATH)
+}
+
+function parseConfigFile(path) {
   try {
-    if (!existsSync(CONFIG_PATH)) return null
-    const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+    if (!existsSync(path)) return null
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
     return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
   } catch (_error) {
     return null
@@ -174,6 +162,28 @@ function respondJson(res, status, body) {
   }
 }
 
+const DIAG_ROUTE = '/api/lume-appearance/diag'
+const DIAG_PATH = join(dirname(CONFIG_PATH), 'lume-appearance.diag.json')
+const DIAG_BODY_MAX_BYTES = 1024 * 1024
+
+function readDiagFile() {
+  try {
+    if (!existsSync(DIAG_PATH)) return {}
+    return JSON.parse(readFileSync(DIAG_PATH, 'utf8'))
+  } catch (_error) {
+    return {}
+  }
+}
+
+function writeDiagFile(value) {
+  try {
+    writeFileSync(DIAG_PATH, JSON.stringify(value, null, 2), 'utf8')
+    return true
+  } catch (_error) {
+    return false
+  }
+}
+
 /** Register the private config route on the injected WebServer. Mounting
  *  problems are logged, never thrown (the web shell must not go down). */
 function registerConfigRoutes(ctx) {
@@ -204,13 +214,48 @@ function registerConfigRoutes(ctx) {
   }
   try {
     ctx.effect(() => {
+      const disposes = []
       try {
-        const dispose = ctx.webServer.register(route)
+        disposes.push(ctx.webServer.register(route))
         console.info(`[lume-appearance] config route ready: ${CONFIG_ROUTE}`)
-        return dispose
       } catch (error) {
         console.error('[lume-appearance] config route registration failed:', error)
-        return () => {}
+      }
+      // Diagnostic sink: the client posts its element stack here so the docked
+      // panel layer can be identified from a real DOM instead of guessed names.
+      try {
+        disposes.push(ctx.webServer.register({
+          kind: 'exact',
+          path: DIAG_ROUTE,
+          handler: async (req, res) => {
+            try {
+              const method = req.method || 'GET'
+              if (method === 'GET' || method === 'HEAD') {
+                respondJson(res, 200, readDiagFile())
+                return
+              }
+              if (method !== 'POST') {
+                respondJson(res, 405, { ok: false, error: 'method-not-allowed' })
+                return
+              }
+              const body = await readJsonBody(req, DIAG_BODY_MAX_BYTES)
+              if (body === null) {
+                respondJson(res, 200, { ok: false, error: 'invalid-body' })
+                return
+              }
+              respondJson(res, 200, { ok: writeDiagFile(body) })
+            } catch (_error) {
+              respondJson(res, 200, { ok: false, error: 'diag-failed' })
+            }
+          },
+        }))
+      } catch (error) {
+        console.error('[lume-appearance] diag route registration failed:', error)
+      }
+      return () => {
+        for (const dispose of disposes) {
+          try { if (typeof dispose === 'function') dispose() } catch (_error) {}
+        }
       }
     }, 'lume-appearance: config route')
   } catch (error) {
@@ -218,30 +263,12 @@ function registerConfigRoutes(ctx) {
   }
 }
 
-export const inject = ['settings', 'webServer']
+export const inject = ['webServer']
 
 /**
- * Register the appearance settings namespace with the settings provider.
+ * Mount the config file layer. The appearance itself is entirely client-side.
  * @param ctx - host plugin context.
  */
 export function apply(ctx) {
-  ctx.inject(['settings'], (settingsCtx) => {
-    const settings = settingsCtx.settings
-    if (settings === undefined || settings === null) return
-    try {
-      if (typeof settings.register === 'function') {
-        settings.register(NS, Schema, { base: {} })
-        return
-      }
-      if (typeof settings.installSection === 'function') {
-        settings.installSection(ctx, NS, Schema, {}, {
-          setSource: () => {},
-          onChange: () => {},
-        })
-      }
-    } catch (error) {
-      ctx.logger?.warn?.(`lume-appearance: settings namespace registration failed: ${String(error)}`)
-    }
-  })
   registerConfigRoutes(ctx)
 }

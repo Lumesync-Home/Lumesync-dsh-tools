@@ -8,7 +8,7 @@ Lumesync 家的 DSH（DeepSeek Harness）工具包集合。都是 **web 插件**
 
 | 目录 | 包名 | 用途 |
 |---|---|---|
-| `packages/rainbow` | `lumesync-rainbow` | **外观层**：接管配色（4 基色 × 明暗）与字体（CJK / 拉丁 / 代码），运行时注入最高优先级 `<style>`；带设置面板。 |
+| `packages/rainbow` | `lumesync-rainbow` | **外观层**：接管配色（5 色 × 明暗 + 对比度滑块）与字体（CJK / 拉丁 / 代码），运行时注入最高优先级 `<style>`；带设置面板。 |
 | `packages/inhand` | `lumesync-inhand` | **移动层**（仅窄屏）：侧栏抽屉、双击/双指缩放守卫、viewport meta、安全区内边距、稳定输入框。 |
 
 两包的 `dist/*.tgz` 是打包产物，可直接分发给 DSH 安装。
@@ -25,7 +25,7 @@ DSH 的 profile（`$DSH_HOME/profiles/<name>/package.json`）里加依赖，二�
     "lumesync-inhand": "link:C:/Lumesync-DSH/plugins/lumesync-inhand"
 
     // 方式二：tgz
-    // "lumesync-rainbow": "file:./lumesync-rainbow-0.1.0.tgz",
+    // "lumesync-rainbow": "file:./lumesync-rainbow-0.2.1.tgz",
     // "lumesync-inhand": "file:./lumesync-inhand-0.1.0.tgz"
   }
 }
@@ -48,8 +48,9 @@ DSH 的 profile（`$DSH_HOME/profiles/<name>/package.json`）里加依赖，二�
 ## 兼容性
 
 - `dsh.engines.dsh >= 0.1.5-rc.1`（两包一致）
-- 外观层依赖 `schemastery`（设置面板 schema）
-- 未在 0.2.x 上验证过：0.2.x 改了 settings 服务与 preset 组合方式，迁移前请读 `docs/` 下的说明
+- 外观层**已迁到 0.2.x 并实测通过**（DSH 0.2.2-rc.5）：去掉客户端 `settingsScope` 硬依赖、去掉主机侧失效的 settings 注册、去掉 `schemastery` 依赖、修正 client 模块 id、配置移出包目录。细节见 `packages/rainbow/README.md` 与 `docs/structure.md`。
+- `dist/lumesync-rainbow-0.2.1.tgz` 是迁移后的包；`0.1.0` 是迁移前版本，仅存档。
+- `lumesync-inhand` 的 client 模块 id 已在 0.5.2 改为 `lumesync-inhand`（原来停在改名前的 `lumesync-mobile`，会导致浏览器半边不挂载）。
 
 ## 目录
 
